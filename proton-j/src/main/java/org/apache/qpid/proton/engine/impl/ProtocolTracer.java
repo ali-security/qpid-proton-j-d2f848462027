@@ -20,6 +20,7 @@
  */
 package org.apache.qpid.proton.engine.impl;
 
+import org.apache.qpid.proton.amqp.security.SaslFrameBody;
 import org.apache.qpid.proton.framing.TransportFrame;
 
 /**
@@ -29,4 +30,11 @@ public interface ProtocolTracer
 {
     public void receivedFrame(TransportFrame transportFrame);
     public void sentFrame(TransportFrame transportFrame);
+
+    /**
+     * Called when a SASL frame body has been successfully decoded from the incoming bytes.
+     *
+     * @param saslFrameBody the decoded SASL frame body
+     */
+    default void receivedSaslBody(SaslFrameBody saslFrameBody) { }
 }

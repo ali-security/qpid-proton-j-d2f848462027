@@ -16,6 +16,9 @@
  */
 package org.apache.qpid.proton.codec.transport;
 
+import static org.apache.qpid.proton.codec.ValidationSupport.validateListCount;
+import static org.apache.qpid.proton.codec.ValidationSupport.validateListSize;
+
 import java.util.Collection;
 
 import org.apache.qpid.proton.amqp.Symbol;
@@ -28,6 +31,7 @@ import org.apache.qpid.proton.codec.DecoderImpl;
 import org.apache.qpid.proton.codec.EncoderImpl;
 import org.apache.qpid.proton.codec.EncodingCodes;
 import org.apache.qpid.proton.codec.FastPathDescribedTypeConstructor;
+import org.apache.qpid.proton.codec.ReadableBuffer;
 import org.apache.qpid.proton.codec.TypeEncoding;
 import org.apache.qpid.proton.codec.WritableBuffer;
 
@@ -82,28 +86,66 @@ public class FastPathFlowType implements AMQPType<Flow>, FastPathDescribedTypeCo
     @Override
     public Flow readValue() {
         DecoderImpl decoder = getDecoder();
-        byte typeCode = decoder.getBuffer().get();
+        ReadableBuffer buffer = decoder.getBuffer();
 
-        @SuppressWarnings("unused")
-        int size = 0;
-        int count = 0;
+        decoder.increaseDecodeDepth();
+        try {
+            byte typeCode = buffer.get();
 
-        switch (typeCode) {
-            case EncodingCodes.LIST0:
-                // TODO - Technically invalid however old decoder also allowed this.
-                break;
-            case EncodingCodes.LIST8:
-                size = ((int)decoder.getBuffer().get()) & 0xff;
-                count = ((int)decoder.getBuffer().get()) & 0xff;
-                break;
-            case EncodingCodes.LIST32:
-                size = decoder.getBuffer().getInt();
-                count = decoder.getBuffer().getInt();
-                break;
-            default:
-                throw new DecodeException("Incorrect type found in Flow encoding: " + typeCode);
+            int size = 0;
+            int count = 0;
+
+            final int oldLimit = buffer.limit();
+            final int newLimit;
+
+            switch (typeCode) {
+                case EncodingCodes.LIST0:
+                    // Technically invalid however old decoder also allowed this. Is rejected by later field check.
+                    newLimit = buffer.position();
+                    break;
+                case EncodingCodes.LIST8:
+                    size = ((int)buffer.get()) & 0xff;
+                    validateListSize(size, buffer.remaining());
+                    newLimit = buffer.position() + size;
+                    count = ((int)buffer.get()) & 0xff;
+                    validateListCount(size, count, buffer.remaining());
+                    break;
+                case EncodingCodes.LIST32:
+                    size = buffer.getInt();
+                    validateListSize(size, buffer.remaining());
+                    newLimit = buffer.position() + size;
+                    count = buffer.getInt();
+                    validateListCount(size, count, buffer.remaining());
+                    break;
+                default:
+                    throw new DecodeException("Incorrect type found in Flow encoding: " + typeCode);
+            }
+
+            if (count < 4) {
+                throw new DecodeException("The outgoing-window field cannot be omitted");
+            }
+
+            try {
+                buffer.limit(newLimit);
+
+                final Flow flow = readFields(decoder, count);
+
+                if (buffer.position() != newLimit) {
+                    throw new DecodeException("Flow incorrectly encoded, left " + (newLimit - buffer.position()) + " bytes from size indicated " + size);
+                }
+
+                return flow;
+            } catch (NullPointerException npe) {
+                throw new DecodeException("Unexpected null value - mandatory field not set? (" + npe.getMessage() + ")", npe);
+            } finally {
+                buffer.limit(oldLimit);
+            }
+        } finally {
+            decoder.decreaseDecodeDepth();
         }
+    }
 
+    private final Flow readFields(DecoderImpl decoder, int count) {
         Flow flow = new Flow();
 
         for (int index = 0; index < count; ++index) {
@@ -151,7 +193,15 @@ public class FastPathFlowType implements AMQPType<Flow>, FastPathDescribedTypeCo
 
     @Override
     public void skipValue() {
-        getDecoder().readConstructor().skipValue();
+        final DecoderImpl decoder = getDecoder();
+
+        decoder.increaseDecodeDepth();
+        try {
+            decoder.readConstructor().skipValue();
+        }
+        finally {
+            decoder.decreaseDecodeDepth();
+        }
     }
 
     @Override

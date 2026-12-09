@@ -19,6 +19,8 @@
  */
 package org.apache.qpid.proton.engine.impl;
 
+import static org.apache.qpid.proton.amqp.transport.ConnectionError.FRAMING_ERROR;
+import static org.apache.qpid.proton.amqp.transport.SessionError.WINDOW_VIOLATION;
 import static org.apache.qpid.proton.engine.impl.AmqpHeader.HEADER;
 import static org.apache.qpid.proton.engine.impl.TransportTestHelper.stringOfLength;
 import static org.junit.Assert.assertArrayEquals;
@@ -1054,6 +1056,10 @@ public class TransportImplTest
     }
 
     private void doSessionIncomingWindowTestImpl(boolean setFrameSize, boolean setSessionCapacity) {
+        doSessionIncomingWindowTestImpl(setFrameSize, setSessionCapacity, false);
+    }
+
+    private void doSessionIncomingWindowTestImpl(boolean setFrameSize, boolean setSessionCapacity, boolean blowWindow) {
         MockTransportImpl transport;
         if(setFrameSize) {
             transport = new MockTransportImpl(5*1024);
@@ -1063,6 +1069,9 @@ public class TransportImplTest
 
         Connection connection = Proton.connection();
         transport.bind(connection);
+
+        Collector collector = Collector.Factory.create();
+        connection.collect(collector);
 
         connection.open();
 
@@ -1175,6 +1184,48 @@ public class TransportImplTest
             expectedWindowSize = expectedWindowSize +1;
         }
         assertEquals("Unexpected session window", UnsignedInteger.valueOf(expectedWindowSize), sentFlow.getIncomingWindow());
+
+        if (blowWindow) {
+            // Fill the window
+            for (int i = 0; i < expectedWindowSize; i++) {
+                handleTransfer(transport, 2 + i, "tagB" + i, "contentB" + i);
+            }
+
+            assertNull(transport.getCondition());
+
+            while(collector.peek() != null) {
+                collector.pop();
+            }
+
+            // Blow the window
+            handleTransfer(transport, 2 + expectedWindowSize, "tagC1", "contentC1" );
+
+            final ErrorCondition condition = transport.getCondition();
+            assertNotNull(condition);
+            assertNotNull(condition.getCondition());
+            assertEquals(WINDOW_VIOLATION, condition.getCondition());
+
+            Event peek = collector.peek();
+            assertNotNull(peek);
+            assertEquals(Event.Type.TRANSPORT_ERROR, peek.getType());
+
+            pumpMockTransport(transport);
+
+            assertEquals("Unexpected frames written: " + getFrameTypesWritten(transport), 7, transport.writes.size());
+            final FrameBody frameBody = transport.writes.get(6);
+            assertTrue("Unexpected frame type: " + frameBody, frameBody instanceof Close);
+            assertEquals(WINDOW_VIOLATION, ((Close) frameBody).getError().getCondition());
+
+            assertEquals(Transport.END_OF_STREAM, transport.pending());
+            // Not asserting capacity, since we didnt actually parse frames its state isnt reflective.
+            // See SessionTest#testBlownSessionIncomingWindow for one that does
+        }
+    }
+
+    @Test
+    public void testBlownSessionIncomingWindow()
+    {
+        doSessionIncomingWindowTestImpl(true, true, true);
     }
 
     /**
@@ -2533,21 +2584,141 @@ public class TransportImplTest
     }
 
     @Test
+    public void testSetMaxFrameSizeBelowMinMaxThrowsIAE()
+    {
+        TransportImpl transport = new TransportImpl();
+        try {
+            transport.setMaxFrameSize(1);
+            fail("Expected exception");
+        } catch (IllegalArgumentException iae) {
+            //expected
+        }
+
+        try {
+            transport.setMaxFrameSize(511);
+            fail("Expected exception");
+        } catch (IllegalArgumentException iae) {
+            //expected
+        }
+    }
+
+    @Test
+    public void testSetOutboundFrameSizeLimitBelowMinMaxThrowsIAE()
+    {
+        TransportImpl transport = new TransportImpl();
+        try {
+            transport.setOutboundFrameSizeLimit(1);
+            fail("Expected exception");
+        } catch (IllegalArgumentException iae) {
+            // Expected
+        }
+
+        try {
+            transport.setOutboundFrameSizeLimit(511);
+            fail("Expected exception");
+        } catch (IllegalArgumentException iae) {
+            // Expected
+        }
+    }
+
+    @Test
+    public void testMaxFrameSizeOfPeerBelowMinimum()
+    {
+        doRejectPeerMaxFrameSizeTestImpl(UnsignedInteger.valueOf(511));
+        doRejectPeerMaxFrameSizeTestImpl(UnsignedInteger.valueOf(1));
+        doRejectPeerMaxFrameSizeTestImpl(UnsignedInteger.valueOf(0));
+    }
+
+    void doRejectPeerMaxFrameSizeTestImpl(UnsignedInteger remoteMaxFrameSize)
+    {
+        assertNotNull(remoteMaxFrameSize);
+        MockTransportImpl transport = new MockTransportImpl();
+        transport.setEmitFlowEventOnSend(false);
+
+        Connection connection = Proton.connection();
+
+        Collector collector = Collector.Factory.create();
+        connection.collect(collector);
+
+        transport.bind(connection);
+
+        pumpMockTransport(transport);
+
+        assertEquals("Unexpected frames written: " + getFrameTypesWritten(transport), 0, transport.writes.size());
+
+        // Now open the connection, expect the Open frame.
+        connection.open();
+
+        pumpMockTransport(transport);
+
+        assertEquals("Unexpected frames written: " + getFrameTypesWritten(transport), 1, transport.writes.size());
+        assertTrue("Unexpected frame type", transport.writes.get(0) instanceof Open);
+
+        while(collector.peek() != null) {
+            collector.pop();
+        }
+
+        // Send the necessary response to open, with frame size below minimum
+        Open open = new Open();
+        if(remoteMaxFrameSize != null) {
+            open.setMaxFrameSize(remoteMaxFrameSize);
+        }
+        transport.handleFrame(new TransportFrame(0, open, null));
+
+        assertEquals("Unexpected frames written: " + getFrameTypesWritten(transport), 1, transport.writes.size());
+        assertTrue("Unexpected frame type", transport.writes.get(0) instanceof Open);
+
+        // Now pump the transport again and expect it to close
+        pumpMockTransport(transport);
+
+        assertEquals("Unexpected frames written: " + getFrameTypesWritten(transport), 2, transport.writes.size());
+        assertTrue("Unexpected frame type", transport.writes.get(0) instanceof Open);
+
+        final FrameBody frameBody = transport.writes.get(1);
+        assertTrue("Unexpected frame type: " + frameBody, frameBody instanceof Close);
+        assertEquals(FRAMING_ERROR, ((Close) frameBody).getError().getCondition());
+
+        final ErrorCondition condition = transport.getCondition();
+        assertNotNull(condition);
+        assertNotNull(condition.getCondition());
+        assertEquals(FRAMING_ERROR, condition.getCondition());
+
+        Event peek = collector.peek();
+        assertNotNull(peek);
+        assertEquals(Event.Type.TRANSPORT_ERROR, peek.getType());
+
+        assertEquals(Transport.END_OF_STREAM, transport.pending());
+        // Not asserting capacity, since we didnt actually parse frames its state isnt reflective.
+    }
+
+    @Test
     public void testMaxFrameSizeOfPeerHasEffect()
     {
-        doMaxFrameSizeTestImpl(0, 0, 5700, 1);
-        doMaxFrameSizeTestImpl(1024, 0, 5700, 6);
+        doMaxFrameSizeTestImpl(null, 0, 5700, 1);
+        doMaxFrameSizeTestImpl(UnsignedInteger.MAX_VALUE, 0, 5700, 1);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(Integer.MAX_VALUE).add(UnsignedInteger.ONE), 0, 5700, 1);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(2048), 0, 5700, 3);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(1024), 0, 5700, 6);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(730), 0, 5700, 9);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(512), 0, 5700, 12);
     }
+
 
     @Test
     public void testMaxFrameSizeOutgoingFrameSizeLimitHasEffect()
     {
-        doMaxFrameSizeTestImpl(0, 512, 5700, 12);
-        doMaxFrameSizeTestImpl(1024, 512, 5700, 12);
-        doMaxFrameSizeTestImpl(1024, 2048, 5700, 6);
+        doMaxFrameSizeTestImpl(null, 1024, 5700, 6);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(512), 1024, 5700, 12);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(730), 1024, 5700, 9);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(1024), 1024, 5700, 6);
+
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(2048), 1024, 5700, 6);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(2048), 1024, 5700, 6);
+        doMaxFrameSizeTestImpl(UnsignedInteger.MAX_VALUE, 1024, 5700, 6);
+        doMaxFrameSizeTestImpl(UnsignedInteger.valueOf(Integer.MAX_VALUE).add(UnsignedInteger.ONE), 1024, 5700, 6);
     }
 
-    void doMaxFrameSizeTestImpl(int remoteMaxFrameSize, int outboundFrameSizeLimit, int contentLength, int expectedNumFrames)
+    void doMaxFrameSizeTestImpl(UnsignedInteger remoteMaxFrameSize, int outboundFrameSizeLimit, int contentLength, int expectedNumTransferFrames)
     {
         MockTransportImpl transport = new MockTransportImpl();
         transport.setEmitFlowEventOnSend(false);
@@ -2580,7 +2751,8 @@ public class TransportImplTest
 
         pumpMockTransport(transport);
 
-        assertEquals("Unexpected frames written: " + getFrameTypesWritten(transport), 3, transport.writes.size());
+        final int start = 3;
+        assertEquals("Unexpected frames written: " + getFrameTypesWritten(transport), start, transport.writes.size());
 
         assertTrue("Unexpected frame type", transport.writes.get(0) instanceof Open);
         assertTrue("Unexpected frame type", transport.writes.get(1) instanceof Begin);
@@ -2588,8 +2760,8 @@ public class TransportImplTest
 
         // Send the necessary responses to open/begin/attach then give sender credit
         Open open = new Open();
-        if(remoteMaxFrameSize != 0) {
-            open.setMaxFrameSize(UnsignedInteger.valueOf(remoteMaxFrameSize));
+        if(remoteMaxFrameSize != null) {
+            open.setMaxFrameSize(remoteMaxFrameSize);
         }
         transport.handleFrame(new TransportFrame(0, open, null));
 
@@ -2620,31 +2792,12 @@ public class TransportImplTest
         // Now pump the transport again and expect transfers for the message
         pumpMockTransport(transport);
 
-        // This calc isn't entirely precise, there is some added performative/frame overhead not
-        // accounted for...but values are chosen to work, and verified here.
-        final int frameCount;
-        if(remoteMaxFrameSize == 0 && outboundFrameSizeLimit == 0) {
-            frameCount = 1;
-        } else if(remoteMaxFrameSize == 0 && outboundFrameSizeLimit != 0) {
-            frameCount = (int) Math.ceil((double)contentLength / (double) outboundFrameSizeLimit);
-        } else {
-            int effectiveMaxFrameSize;
-            if(outboundFrameSizeLimit != 0) {
-                effectiveMaxFrameSize = Math.min(outboundFrameSizeLimit, remoteMaxFrameSize);
-            } else {
-                effectiveMaxFrameSize = remoteMaxFrameSize;
-            }
+        final int totalExpected = start + expectedNumTransferFrames;
+        assertEquals("Unexpected total frames written: " + getFrameTypesWritten(transport), totalExpected, transport.writes.size());
 
-            frameCount = (int) Math.ceil((double)contentLength / (double) effectiveMaxFrameSize);
-        }
-
-        assertEquals("Unexpected number of frames calculated", expectedNumFrames, frameCount);
-
-        final int start = 3;
-        final int totalExpected = start + frameCount;
-        assertEquals("Unexpected frames written: " + getFrameTypesWritten(transport), totalExpected, transport.writes.size());
         for(int i = start; i < totalExpected; i++) {
-            assertTrue("Unexpected frame type", transport.writes.get(i) instanceof Transfer);
+            final FrameBody frame = transport.writes.get(i);
+            assertTrue("Unexpected frame type at index " + i + ": " + frame, frame instanceof Transfer);
         }
     }
 
@@ -3636,5 +3789,110 @@ public class TransportImplTest
         assertNotNull("Expected an ErrorCondition to be returned", transport.getCondition());
         assertEquals("Unexpected ErrorCondition returned", ConnectionError.FRAMING_ERROR, transport.getCondition().getCondition());
         assertEquals("Unexpected description returned", "connection aborted", transport.getCondition().getDescription());
+    }
+
+    @Test
+    public void testSetGetMaxTransfersPerDelivery()
+    {
+        TransportImpl transport = new TransportImpl();
+        assertEquals(65535, transport.getMaxTransfersPerDelivery());
+
+        transport.setMaxTransfersPerDelivery(2);
+        assertEquals(2, transport.getMaxTransfersPerDelivery());
+
+        transport.setMaxTransfersPerDelivery(0);
+        assertEquals(0, transport.getMaxTransfersPerDelivery());
+
+        try {
+            transport.setMaxTransfersPerDelivery(-1);
+            fail("Expected exception");
+        } catch (IllegalArgumentException iae) {
+            //expected
+        }
+    }
+
+    // Sealed non-breaking backport (CVE-2026-66273): the AMQP frame decoder keeps the 65535 per-array
+    // 0-width element limit, and the cumulative budget per frame stops a performative stacking arrays,
+    // each within the per-array limit, from amplifying allocation.
+    @Test
+    public void testStackedZeroWidthElementArraysInFrameProvokeDecodeError() {
+        MockTransportImpl transport = new MockTransportImpl();
+        Connection connection = Proton.connection();
+        transport.bind(connection);
+        connection.open();
+
+        pumpMockTransport(transport);
+
+        assertEquals("Unexpected frames written: " + getFrameTypesWritten(transport), 1, transport.writes.size());
+        assertTrue("Unexpected frame type", transport.writes.get(0) instanceof Open);
+
+        transport.tail().put(HEADER);
+        transport.process();
+
+        // Open whose properties map holds two array32 of 40000 null elements each: zero bytes per element on the wire.
+        byte[] bytes = new byte[] { 0x00, 0x00, 0x00, 0x36, // Frame size = 54 bytes.
+                0x02, 0x00, 0x00, 0x00, // DOFF, TYPE, 2x CHANNEL
+                0x00, 0x53, 0x10, (byte) 0xC0, 0x29, 0x0A, // Described-type, ulong type, Open descriptor, list8 size 41 count 10.
+                (byte) 0xA1, 0x01, 0x61, // container-id "a"
+                0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, // hostname .. desired-capabilities not present
+                (byte) 0xC1, 0x1B, 0x04, // properties: map8 size 27 count 4
+                (byte) 0xA3, 0x01, 0x78, // key symbol "x"
+                (byte) 0xF0, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, (byte) 0x9C, 0x40, 0x40, // value: array32 size 5 count 40000 of null
+                (byte) 0xA3, 0x01, 0x79, // key symbol "y"
+                (byte) 0xF0, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, (byte) 0x9C, 0x40, 0x40 }; // value: array32 size 5 count 40000 of null
+
+        transport.tail().put(bytes);
+        transport.process();
+
+        ErrorCondition condition = transport.getCondition();
+        assertNotNull("Expected a transport error condition", condition);
+        assertEquals(FRAMING_ERROR, condition.getCondition());
+        assertTrue("Unexpected description: " + condition.getDescription(),
+                condition.getDescription().contains("Total 0-width array element count 80000"));
+        assertEquals(EndpointState.UNINITIALIZED, connection.getRemoteState());
+    }
+
+    @Test
+    public void testZeroWidthElementArraysWithinLimitInSeparateFramesAreDecoded() {
+        MockTransportImpl transport = new MockTransportImpl();
+        Connection connection = Proton.connection();
+        transport.bind(connection);
+        connection.open();
+
+        pumpMockTransport(transport);
+
+        transport.tail().put(HEADER);
+        transport.process();
+
+        // Open whose properties map holds one array32 of 40000 null elements.
+        byte[] open = new byte[] { 0x00, 0x00, 0x00, 0x29, // Frame size = 41 bytes.
+                0x02, 0x00, 0x00, 0x00, // DOFF, TYPE, 2x CHANNEL
+                0x00, 0x53, 0x10, (byte) 0xC0, 0x1C, 0x0A, // Described-type, ulong type, Open descriptor, list8 size 28 count 10.
+                (byte) 0xA1, 0x01, 0x61, // container-id "a"
+                0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, // hostname .. desired-capabilities not present
+                (byte) 0xC1, 0x0E, 0x02, (byte) 0xA3, 0x01, 0x78, // properties: map8 size 14 count 2, key symbol "x"
+                (byte) 0xF0, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, (byte) 0x9C, 0x40, 0x40 }; // value: array32 size 5 count 40000 of null
+
+        transport.tail().put(open);
+        transport.process();
+
+        assertNull("Unexpected transport error condition", transport.getCondition());
+        assertEquals(EndpointState.ACTIVE, connection.getRemoteState());
+
+        // Close whose error info map holds another array32 of 40000 null elements, decoded in its own frame.
+        byte[] close = new byte[] { 0x00, 0x00, 0x00, 0x28, // Frame size = 40 bytes.
+                0x02, 0x00, 0x00, 0x00, // DOFF, TYPE, 2x CHANNEL
+                0x00, 0x53, 0x18, (byte) 0xC0, 0x1B, 0x01, // Described-type, ulong type, Close descriptor, list8 size 27 count 1.
+                0x00, 0x53, 0x1D, (byte) 0xC0, 0x15, 0x03, // error: Described-type, ulong type, Error descriptor, list8 size 21 count 3.
+                (byte) 0xA3, 0x01, 0x61, // condition symbol "a"
+                0x40, // description not present
+                (byte) 0xC1, 0x0E, 0x02, (byte) 0xA3, 0x01, 0x78, // info: map8 size 14 count 2, key symbol "x"
+                (byte) 0xF0, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, (byte) 0x9C, 0x40, 0x40 }; // value: array32 size 5 count 40000 of null
+
+        transport.tail().put(close);
+        transport.process();
+
+        assertEquals(EndpointState.CLOSED, connection.getRemoteState());
+        assertEquals(Symbol.valueOf("a"), connection.getRemoteCondition().getCondition());
     }
 }

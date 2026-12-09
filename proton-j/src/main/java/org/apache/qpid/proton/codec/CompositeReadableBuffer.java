@@ -559,6 +559,11 @@ public class CompositeReadableBuffer implements ReadableBuffer {
             decoded = readStringFromComponents(decoder);
         }
 
+        // The decode above consumes the view of this buffer up to the current limit
+        // but does not update this buffer's own position, callers expect the read
+        // to have advanced this buffer to the end of the encoded value.
+        position(limit());
+
         return decoded.toString();
     }
 

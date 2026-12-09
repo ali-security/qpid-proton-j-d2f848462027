@@ -30,11 +30,24 @@ import org.apache.qpid.proton.codec.Data;
 
 public class DataImpl implements Data
 {
+    private static final int DEFAULT_MAX_DECODE_DEPTH = 50;
 
     private Element _first;
     private Element _current;
     private Element _parent;
 
+    // Sealed non-breaking backport: default raised from upstream's 0 to 65535 so legitimate
+    // zero-width-element arrays still decode. The limit applies to each array, and also to the
+    // running total across all arrays in one decode() call (see zeroWidthElementsDecoded).
+    private int zeroWidthElementLimit = 65535;
+    private int maxDecodeDepth = DEFAULT_MAX_DECODE_DEPTH;
+    private int decodeDepth = 0;
+
+    // Sealed non-breaking backport: the per-array zero-width element limit is kept at 65535 for
+    // compatibility with the uniform arrays 0.31.0 itself encodes, so the per-array check alone does
+    // not bound the work. This cumulative budget bounds the total zero-width elements allocated per
+    // decode() call, so stacked array headers with 0-width element constructors cannot amplify allocation.
+    private long zeroWidthElementsDecoded = 0;
 
     public DataImpl()
     {
@@ -170,6 +183,7 @@ public class DataImpl implements Data
     @Override
     public long decode(ByteBuffer buf)
     {
+        zeroWidthElementsDecoded = 0;
         return DataDecoder.decode(buf, this);
     }
 
@@ -866,5 +880,59 @@ public class DataImpl implements Data
                              System.identityHashCode(_current),
                              System.identityHashCode(_parent),
                              sb);
+    }
+
+    @Override
+    public int getZeroWidthElementLimit() {
+        return zeroWidthElementLimit;
+    }
+
+    @Override
+    public void setZeroWidthElementLimit(int zeroWidthElementLimit) {
+        this.zeroWidthElementLimit = zeroWidthElementLimit;
+    }
+
+    /**
+     * Returns the maximum decode depth allowed before error when decoding Maps, Lists,
+     * Arrays, and certain related DescribedTypes from an encoded payload.
+     *
+     * @return the maximum depth limit before error for Maps, Lists, Arrays and related DescribedTypes.
+     */
+    public int getMaxDecodeDepth() {
+        return maxDecodeDepth;
+    }
+
+    /**
+     * Configures the maximum decode depth allowed before error when decoding Maps, Lists,
+     * Arrays, and certain related DescribedTypes from an encoded payload. Default is 50.
+     *
+     * It would be unusual to set this to less than 3 due to nesting of types that make up
+     * the base protocol itself.
+     */
+    public void setMaxDecodeDepth(int maxDecodeDepth) {
+        this.maxDecodeDepth = maxDecodeDepth;
+    }
+
+    void increaseDecodeDepth() {
+        if (++decodeDepth > maxDecodeDepth) {
+            --decodeDepth; // Reset so the unwind goes back to zero
+            throw new IllegalArgumentException("The nesting of types in the object being decoded exceeded the configured limit: " + maxDecodeDepth);
+        }
+    }
+
+    void decreaseDecodeDepth() {
+        if(--decodeDepth < 0) {
+            ++decodeDepth; // Reset so the unwind goes back to zero
+            throw new IllegalStateException("Decode depth cannot go negative");
+        }
+    }
+
+    void consumeZeroWidthElementBudget(final int count) {
+        zeroWidthElementsDecoded += count;
+        if (zeroWidthElementsDecoded > zeroWidthElementLimit) {
+            throw new IllegalArgumentException("Total 0-width array element count " + zeroWidthElementsDecoded
+                    + " in the object being decoded is greater than the allowed 0-width-element limit for arrays ("
+                    + zeroWidthElementLimit + ")");
+        }
     }
 }
