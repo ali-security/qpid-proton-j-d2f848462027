@@ -46,7 +46,7 @@
     <surefire.version>2.21.0</surefire.version>
 
     <!-- surefire forked jvm arguments -->
-    <argLine>-Xmx2g -enableassertions ${jacoco-config}</argLine>
+    <argLine>-Xmx2g -enableassertions -Djdk.security.allowNonCaAnchor=true ${jacoco-config}</argLine>
   </properties>
 
   <dependencyManagement>
